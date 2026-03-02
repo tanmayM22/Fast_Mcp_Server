@@ -19,8 +19,8 @@ A Python-based **Model Context Protocol (MCP)** server that exposes Azure DevOps
 ## Project Structure
 
 ```
-├── server.py                  # Main MCP server (all 14 tools)
-├── test_mcp_client.py         # OpenAI API connectivity test script
+├── server.py                  # Main MCP server (all 18 tools)
+├── test_mcp_client.py         # MCP server smoke test client
 ├── TECHNICAL_DOCUMENTATION.md # Full API reference & architecture docs
 ├── requirements.txt           # Python dependencies
 ├── .env.example               # Environment variable template
@@ -84,7 +84,7 @@ The server starts on `http://0.0.0.0:8001/mcp` using Streamable HTTP transport. 
 
 ---
 
-## Exposed Tools
+## Exposed Tools (18)
 
 | # | Tool | Category | Description |
 |---|------|----------|-------------|
@@ -98,10 +98,16 @@ The server starts on `http://0.0.0.0:8001/mcp` using Streamable HTTP transport. 
 | 8 | `workitems_create_work_item` | Work Items | Create Bug/Task/User Story/etc. |
 | 9 | `workitems_update_work_item` | Work Items | Update via JSON Patch (REST) |
 | 10 | `workitems_generate_test_cases` | Test Cases | Generate Markdown test case table |
-| 11 | `workitems_create_test_case` | Test Cases | Create Test Case with Steps XML |
-| 12 | `workitems_get_test_case_details` | Test Cases | Parse and return test steps |
-| 13 | `testplans_create_from_epic` | Test Plans | Auto-generate test plan from Epic |
-| 14 | `workitems_echo` | Utility | Connectivity test |
+| 11 | `update_tc_steps` | Test Cases | Update test case steps (compact format) |
+| 12 | `workitems_create_test_case` | Test Cases | Create Test Case with Steps XML |
+| 13 | `workitems_get_test_case_details` | Test Cases | Parse and return test steps |
+| 14 | `testplans_create_from_epic` | Test Plans | Auto-generate test plan from Epic |
+| 15 | `workitems_assign_user` | Work Items | Assign a work item to a user |
+| 16 | `workitems_link_parent_child` | Work Items | Link two work items as parent-child |
+| 17 | `workitems_create_epic` | Work Items | Create an Epic with sprint dates |
+| 18 | `workitems_daily_overview` | Work Items | Active items sorted by deadline urgency |
+| 19 | `workitems_search_similar` | Work Items | Fuzzy-search for similar work items |
+| 20 | `workitems_echo` | Utility | Connectivity test |
 
 For detailed API reference, parameters, and return schemas, see [TECHNICAL_DOCUMENTATION.md](TECHNICAL_DOCUMENTATION.md).
 
@@ -116,7 +122,7 @@ AI Agent / MCP Client
         ▼
 ┌─────────────────────────────┐
 │      FastMCP Framework      │
-│   14 registered @mcp.tool   │
+│   20 registered @mcp.tool   │
 │         functions            │
 ├──────────┬──────────────────┤
 │ Azure DevOps │ Azure DevOps │

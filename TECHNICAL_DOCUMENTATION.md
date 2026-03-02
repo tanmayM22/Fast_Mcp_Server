@@ -1,8 +1,8 @@
 # Azure DevOps FastMCP Server — Technical Documentation
 
-> **Version**: 1.0  
-> **Last Updated**: February 22, 2026  
-> **Primary File**: `server.py` (886 lines)
+> **Version**: 1.1  
+> **Last Updated**: March 2, 2026  
+> **Primary File**: `server.py` (~1420 lines, 20 tools)
 
 ---
 
@@ -325,6 +325,69 @@ All tools are registered via the `@mcp.tool(name="...")` decorator. Each returns
 
 ---
 
+### Work Item Operations (Extended)
+
+#### `update_tc_steps`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `update_tc_steps` |
+| **Parameters** | `tc_id: int`, `steps: str` |
+| **Returns** | `dict` (result from `workitems_update_work_item`) |
+| **Description** | Updates test case steps using a compact pipe-delimited format. Steps are separated by `|`; within each step, the action and expected result are separated by `;`. If no `;` is present, expected defaults to `"Verify"`. Builds Azure DevOps Steps XML and delegates to `workitems_update_work_item`. |
+
+**Example input:**
+```
+"Click login;Login page loads | Enter credentials;Form validates | Submit;Dashboard shown"
+```
+
+#### `workitems_assign_user`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `workitems_assign_user` |
+| **Parameters** | `work_item_id: int`, `user_email: str` |
+| **Returns** | `{ message }` or `{ error }` |
+| **Description** | Assigns an existing work item to a specific user by email address. Uses direct REST API with `HTTPBasicAuth`. |
+
+#### `workitems_link_parent_child`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `workitems_link_parent_child` |
+| **Parameters** | `parent_id: int`, `child_id: int` |
+| **Returns** | `{ message }` or `{ error }` |
+| **Description** | Creates a parent-child hierarchy link between two existing work items using `System.LinkTypes.Hierarchy-Reverse`. |
+
+#### `workitems_create_epic`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `workitems_create_epic` |
+| **Parameters** | `title: str`, `description: str?`, `assigned_to: str?`, `priority: int = 2`, `parent_id: int?`, `start_date: str?`, `end_date: str?`, `sprint_days: int = 7`, `project_id: str?` |
+| **Returns** | `{ id, title, state, type, startDate, endDate, sprintDays, url, message }` |
+| **Description** | Creates an Epic work item with automatic sprint date calculation. If only `start_date` is provided, `end_date` defaults to `start_date + sprint_days`. Optionally links to a parent work item. |
+
+#### `workitems_daily_overview`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `workitems_daily_overview` |
+| **Parameters** | `assigned_to: str?`, `project_id: str?` |
+| **Returns** | `{ project, date, totalItems, overdue, dueToday, dueSoon, items: [...], message }` |
+| **Description** | Returns all active (non-Closed/Removed/Done) work items sorted by deadline proximity. Items are labeled with urgency: `OVERDUE`, `DUE TODAY`, `DUE SOON`, `UPCOMING`, or `NO DEADLINE`. Ideal for daily standup summaries. |
+
+#### `workitems_search_similar`
+
+| Property | Value |
+|----------|-------|
+| **Tool Name** | `workitems_search_similar` |
+| **Parameters** | `search_text: str`, `project_id: str?`, `top: int = 10` |
+| **Returns** | `{ project, searchKeywords, count, items: [...], message }` |
+| **Description** | Searches for existing work items similar to the given text. Extracts up to 8 meaningful keywords (filtering stop words), then queries via WIQL with `Contains` on both title and description. Useful for duplicate detection before creating new work items. |
+
+---
+
 ### Utility
 
 #### `workitems_echo`
@@ -382,7 +445,20 @@ def tool_function(params) -> dict:
 
 ## Test Client
 
-`test_mcp_client.py` is a minimal OpenAI API test script (not an MCP client despite the name). It verifies connectivity to the OpenAI API using `gpt-4o-mini`. To test the MCP server itself, connect an MCP-compatible client to `http://localhost:8001/mcp`.
+`test_mcp_client.py` is an MCP server smoke test that verifies:
+1. **Session initialization** — Sends `initialize` JSON-RPC to the server
+2. **Tool discovery** — Calls `tools/list` and prints available tools
+3. **Echo round-trip** — Calls `workitems_echo` and verifies the response
+4. **Project listing** — Calls `projects_list_projects` (requires valid PAT)
+
+**Usage:**
+```bash
+# Start the server first
+python server.py
+
+# In another terminal
+python test_mcp_client.py
+```
 
 ---
 
@@ -395,6 +471,7 @@ def tool_function(params) -> dict:
 | `msrest` | Authentication (`BasicAuthentication`) for Azure SDK |
 | `python-dotenv` | Load `.env` file into environment variables |
 | `requests` | Direct REST API calls (work item updates, test plan creation) |
+| `rapidfuzz` | Fuzzy string matching for `workitems_search_similar` |
 
 ### Standard Library Usage
 - `os` — Environment variable access
@@ -421,7 +498,13 @@ def tool_function(params) -> dict:
 | 8 | `workitems_create_work_item` | Work Items | SDK | `work_item_type`, `title`, `description?`, `project?`, `assigned_to?`, `priority?` |
 | 9 | `workitems_update_work_item` | Work Items | REST | `work_item_id`, `patch_ops`, `expected_rev?` |
 | 10 | `workitems_generate_test_cases` | Test Cases | SDK | `work_item_id` |
-| 11 | `workitems_create_test_case` | Test Cases | SDK | `title`, `description`, `parent_bug_id`, `project?`, `area_path?`, `iteration_path?`, `priority?` |
-| 12 | `workitems_get_test_case_details` | Test Cases | SDK | `test_case_id` |
-| 13 | `testplans_create_from_epic` | Test Plans | REST+SDK | `epic_id`, `project?`, `area_path?`, `iteration?` |
-| 14 | `workitems_echo` | Utility | — | `message` |
+| 11 | `update_tc_steps` | Test Cases | REST | `tc_id`, `steps` |
+| 12 | `workitems_create_test_case` | Test Cases | SDK | `title`, `description`, `parent_bug_id`, `project?`, `area_path?`, `iteration_path?`, `priority?` |
+| 13 | `workitems_get_test_case_details` | Test Cases | SDK | `test_case_id` |
+| 14 | `testplans_create_from_epic` | Test Plans | REST+SDK | `epic_id`, `project?`, `area_path?`, `iteration?` |
+| 15 | `workitems_assign_user` | Work Items | REST | `work_item_id`, `user_email` |
+| 16 | `workitems_link_parent_child` | Work Items | REST | `parent_id`, `child_id` |
+| 17 | `workitems_create_epic` | Work Items | REST | `title`, `description?`, `assigned_to?`, `priority?`, `parent_id?`, `start_date?`, `end_date?`, `sprint_days?`, `project_id?` |
+| 18 | `workitems_daily_overview` | Work Items | SDK | `assigned_to?`, `project_id?` |
+| 19 | `workitems_search_similar` | Work Items | SDK | `search_text`, `project_id?`, `top?` |
+| 20 | `workitems_echo` | Utility | — | `message` |

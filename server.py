@@ -1,32 +1,29 @@
-"""
-Azure DevOps FastMCP Server (complete, updated)
+"""Azure DevOps MCP Server.
 
-What this version fixes/changes:
-- Removes duplicate imports and unused openai import.
-- Uses consistent @mcp.tool(name="...") names for every tool (stable MCP schema).
-- Adds a strict JSON return shape and better error messages.
-- Keeps your existing tools (projects, repos, PRs, pipelines, work items).
-- Fixes Test Case link relation: uses Microsoft.VSTS.Common.TestedBy-Forward (valid link type).
-- Makes Test Case creation resilient: if the TestedBy relation is rejected by the project, it still creates the Test Case without the relation and returns a warning.
-- Keeps assignment behavior: assigns the Test Case to the bug creator (System.CreatedBy) when possible, otherwise leaves it unassigned.
+A Model Context Protocol (MCP) server that exposes Azure DevOps operations
+as AI-consumable tools. Built on the FastMCP framework, it enables AI agents
+to manage projects, repositories, pipelines, work items, test cases, and
+test plans through a standard MCP interface.
 
-Notes:
-- Your agent-side shortcut 'tc <id>' relies on workitems_get_work_item + workitems_create_test_case.
-- If you still see HTTP 400 on /mcp, it is usually due to tool schema mismatch between client and server.
-  Consistent tool names and parameter types help reduce this (see FastMCP tools docs). [web:265][web:268]
+Transport: Streamable HTTP on http://0.0.0.0:8001/mcp
+
+See TECHNICAL_DOCUMENTATION.md for the full API reference.
 """
 
 import os
 import re
 import base64
 from typing import Optional, Any, Dict, List
+from datetime import datetime, timedelta
 
 import requests
+from requests.auth import HTTPBasicAuth
 from dotenv import load_dotenv
 from msrest.authentication import BasicAuthentication
 from azure.devops.connection import Connection
 from fastmcp import FastMCP
 from xml.sax.saxutils import escape as xml_escape
+from rapidfuzz import fuzz  # fuzzy string matching for similarity search
 
 load_dotenv()
 
@@ -424,17 +421,55 @@ def workitems_generate_test_cases(work_item_id: int) -> str:
             f"Error: {str(e)}\n"
         )
 
+@mcp.tool(name="update_tc_steps")
+def update_tc_steps(tc_id: int, steps: str) -> dict:
+    """
+    Update test case steps using a compact pipe-delimited format.
+
+    Each step is separated by '|'. Within each step, the action and expected
+    result are separated by ';'. If no ';' is present, expected defaults to 'Verify'.
+
+    Example:
+        steps = "Click login;Login page loads | Enter credentials;Success"
+
+    Args:
+        tc_id: The Test Case work item ID to update.
+        steps: Steps in format 'action;expected | action;expected | ...'.
+    """
+    lines = [l.strip() for l in steps.split('|')]
+    xml = '<steps id="0">'
+    for i, line in enumerate(lines, 1):
+        if ';' in line:
+            action, expected = line.split(';', 1)
+        else:
+            action, expected = line, 'Verify'
+        xml += f'<step id="{i}" type="ValidateStep"><parameterizedString isformatted="true">{action}</parameterizedString><parameterizedString isformatted="true">{expected}</parameterizedString></step>'
+    xml += '</steps>'
+    
+    patch = [{"op": "add", "path": "/fields/Microsoft.VSTS.TCM.Steps", "value": xml}]
+    return workitems_update_work_item(tc_id, patch)
+
+
 
 @mcp.tool(name="workitems_create_test_case")
 def workitems_create_test_case(
     title: str,
     description: str,
     parent_bug_id: int,
-    project: str = None,
-    area_path: str = None,
-    iteration_path: str = None,
+    project: str = "adGPT - Project Group Paderborn",
+    area_path: str = "adGPT - Project Group Paderborn",
+    iteration_path: str = "adGPT - Project Group Paderborn\\Sprint 1",
     priority: int = 2,
 ) -> dict:
+    """
+    Creates an Azure DevOps Test Case with Steps stored in Microsoft.VSTS.TCM.Steps.
+
+    Key points for ADO Steps UI compatibility:
+    - Use the classic XML shape: <steps id="0"><step ...><parameterizedString ...>...</parameterizedString>...</step></steps>
+    - Include <description/> inside each <step> (this matches your earlier working generator style).
+    - Use isformatted="true" (matches your earlier visible case).
+    - Filter markdown headings like "### Steps" so they don't become steps.
+    """
     import re
     import os
     from xml.sax.saxutils import escape as xml_escape
@@ -443,32 +478,48 @@ def workitems_create_test_case(
         connection = get_azure_connection()
         wit_client = connection.clients.get_work_item_tracking_client()
 
+        # -------------------------
         # Parse input into step lines
+        # -------------------------
         raw_lines = [ln.strip() for ln in (description or "").splitlines() if ln.strip()]
         if not raw_lines:
             raw_lines = ["Execute test step"]
 
         # Remove user-added numbering/bullets to avoid double numbering in ADO Steps grid
-        # Examples removed: "1. ", "1) ", "01. ", "- ", "• "
         def strip_leading_marker(s: str) -> str:
             s = re.sub(r"^\s*(?:step\s*)?\d{1,3}\s*[\.\)]\s+", "", s, flags=re.IGNORECASE)
             s = re.sub(r"^\s*[-•]\s+", "", s)
             return s.strip()
 
-        lines = [strip_leading_marker(x) for x in raw_lines if strip_leading_marker(x)]
+        lines = []
+        for x in raw_lines:
+            y = strip_leading_marker(x)
+            if y:
+                lines.append(y)
+
         if not lines:
             lines = ["Execute test step"]
 
-        # Optional: treat headings like "Steps to test:" / "Expected result:" as non-steps
+        # Remove common section headings (from LLM markdown / templates)
+        # (prevents "### Steps" or "### Expected Result" from becoming a "step")
         lines = [x for x in lines if x.lower() not in ("steps to test:", "expected result:")]
+        lines = [x for x in lines if x.strip().lower() not in ("steps", "expected result")]
+        lines = [x for x in lines if not re.match(r"^\s*#{1,6}\s+", x)]  # markdown headings like "### Steps"
 
-        # Build Steps XML (plain text inside parameterizedString)
-        last_id = len(lines)
-        steps_xml_parts = [f'<steps id="0" last="{last_id}">']
+        if not lines:
+            lines = ["Execute test step"]
+
+        # -------------------------
+        # Build Steps XML (classic ADO shape)
+        # -------------------------
+        steps_xml_parts = ['<steps id="0">']
 
         for i, line in enumerate(lines, start=1):
             action_text = xml_escape(line, {'"': "&quot;", "'": "&apos;"})
-            expected_text = ""  # keep empty unless you parse expected results separately
+
+            # If you don't parse expected result separately, keep it non-empty
+            # so the Steps grid always has a visible Expected column value.
+            expected_text = "Expected result"
 
             steps_xml_parts.append(
                 f'<step id="{i}" type="ValidateStep">'
@@ -481,6 +532,9 @@ def workitems_create_test_case(
         steps_xml_parts.append("</steps>")
         steps_xml = "".join(steps_xml_parts)
 
+        # -------------------------
+        # Create patch document
+        # -------------------------
         patch = [
             {"op": "add", "path": "/fields/System.Title", "value": title},
             {"op": "add", "path": "/fields/Microsoft.VSTS.TCM.Steps", "value": steps_xml},
@@ -489,22 +543,27 @@ def workitems_create_test_case(
             {"op": "add", "path": "/fields/System.IterationPath", "value": iteration_path},
         ]
 
-        # Assign to bug creator (best-effort)
-        assigned_to = None
+        # Assign to creator of the parent work item (best-effort)
         try:
-            bug = wit_client.get_work_item(parent_bug_id)
-            created_by = bug.fields.get("System.CreatedBy")
-            if isinstance(created_by, dict):
-                assigned_to = created_by.get("displayName")
+            parent = wit_client.get_work_item(parent_bug_id)
+            created_by = (parent.fields or {}).get("System.CreatedBy")
+            assigned_to = created_by.get("displayName") if isinstance(created_by, dict) else None
             if assigned_to:
-                patch.append({"op": "add", "path": "/fields/System.AssignedTo", "value": {"displayName": assigned_to}})
+                # Keep it simple: most of your other code uses a string identity
+                patch.append({"op": "add", "path": "/fields/System.AssignedTo", "value": assigned_to})
         except Exception:
             pass
 
-        # Link to parent bug (best-effort)
+        # Link to parent work item (best-effort)
+        # NOTE: Use the same env var style as your other tools if possible.
         try:
-            org_url = os.getenv("AZURE_DEVOPS_ORG_URL")
+            org_url = (
+                os.getenv("AZUREDEVOPSORGURL")
+                or os.getenv("AZURE_DEVOPS_ORG_URL")
+                or os.getenv("AZURE_DEVOPS_ORGURL")
+            )
             if org_url:
+                org_url = org_url.rstrip("/")
                 patch.append(
                     {
                         "op": "add",
@@ -512,7 +571,7 @@ def workitems_create_test_case(
                         "value": {
                             "rel": "Microsoft.VSTS.Common.TestedBy-Forward",
                             "url": f"{org_url}/{project}/_apis/wit/workItems/{parent_bug_id}",
-                            "attributes": {"comment": f"Test case for bug {parent_bug_id}"},
+                            "attributes": {"comment": f"Test case for work item {parent_bug_id}"},
                         },
                     }
                 )
@@ -531,7 +590,7 @@ def workitems_create_test_case(
 
     except Exception as e:
         return {"error": str(e), "bug_id": parent_bug_id, "title": title}
-    
+
 
 @mcp.tool(name="workitems_get_test_case_details")
 def workitems_get_test_case_details(test_case_id: int) -> dict:
@@ -689,14 +748,13 @@ def workitems_get_test_case_details(test_case_id: int) -> dict:
             raw_steps_field = steps_payload
             parsed = []
 
-    # --- NEW: Remove empty placeholder steps and renumber ---
+    # Remove empty placeholder steps and renumber
     parsed = [
         st for st in parsed
         if (st.get("action") or "").strip() or (st.get("expected") or "").strip()
     ]
     for i, st in enumerate(parsed, start=1):
         st["num"] = i
-    # -------------------------------------------------------
 
     # No steps is not a parse error; steps_parse_ok remains True when s is empty.
     out = base_response()
@@ -866,9 +924,510 @@ def testplans_create_from_epic(
         return {"error": str(e), "epic_id": epic_id}
 
 
+# ──────────────────────────────────────────────────────────────────────
+#  MERGED TOOLS FROM SCRIPT 2
+# ──────────────────────────────────────────────────────────────────────
+
+@mcp.tool(name="workitems_assign_user")
+def workitems_assign_user(work_item_id: int, user_email: str) -> dict:
+    """
+    Assign a work item to a user by their email address.
+
+    Args:
+        work_item_id: The ID of the work item to assign.
+        user_email: The email address of the user to assign to.
+    """
+    try:
+        org_url = (AZURE_DEVOPS_ORG_URL or "").rstrip("/")
+        project_encoded = requests.utils.quote(DEFAULT_PROJECT or "")
+        url = f"{org_url}/{project_encoded}/_apis/wit/workitems/{work_item_id}?api-version=7.1"
+        
+        patch_document = [
+            {
+                "op": "add",
+                "path": "/fields/System.AssignedTo",
+                "value": user_email
+            }
+        ]
+        
+        headers = {
+            "Content-Type": "application/json-patch+json"
+        }
+        
+        response = requests.patch(
+            url, 
+            json=patch_document, 
+            headers=headers, 
+            auth=HTTPBasicAuth('', AZURE_DEVOPS_PAT)
+        )
+        
+        if response.status_code == 200:
+            return {"message": f"Successfully assigned work item {work_item_id} to {user_email}."}
+        else:
+            return {"error": f"Failed to assign. Error {response.status_code}: {response.text}"}
+            
+    except Exception as e:
+        return {"error": str(e)}
+
+@mcp.tool(name="workitems_link_parent_child")
+def workitems_link_parent_child(parent_id: int, child_id: int) -> dict:
+    """
+    Create a parent-child hierarchy link between two work items.
+
+    Args:
+        parent_id: The work item ID that becomes the parent.
+        child_id:  The work item ID that becomes the child.
+    """
+    try:
+        org_url = (AZURE_DEVOPS_ORG_URL or "").rstrip("/")
+        project_encoded = requests.utils.quote(DEFAULT_PROJECT or "")
+        
+        url = f"{org_url}/{project_encoded}/_apis/wit/workitems/{child_id}?api-version=7.1"
+        parent_url = f"{org_url}/{project_encoded}/_apis/wit/workItems/{parent_id}"
+        
+        patch_document = [
+            {
+                "op": "add",
+                "path": "/relations/-",
+                "value": {
+                    "rel": "System.LinkTypes.Hierarchy-Reverse",
+                    "url": parent_url,
+                    "attributes": {
+                        "comment": "Linked via MCP Agent"
+                    }
+                }
+            }
+        ]
+        
+        headers = {
+            "Content-Type": "application/json-patch+json"
+        }
+        
+        response = requests.patch(
+            url, 
+            json=patch_document, 
+            headers=headers, 
+            auth=HTTPBasicAuth('', AZURE_DEVOPS_PAT)
+        )
+        
+        if response.status_code == 200:
+            return {"message": f"Successfully linked {child_id} as a child to parent {parent_id}."}
+        else:
+            return {"error": f"Failed to link. Error {response.status_code}: {response.text}"}
+            
+    except Exception as e:
+        return {"error": str(e)}
+
+@mcp.tool(name="workitems_create_epic")
+def workitems_create_epic(
+    title: str,
+    description: str = None,
+    assigned_to: str = None,
+    priority: int = 2,
+    parent_id: int = None,
+    start_date: str = None,
+    end_date: str = None,
+    sprint_days: int = 7,
+    project_id: str = None
+) -> dict:
+    """
+    Creates an Epic work item in Azure DevOps from a frontend prompt.
+
+    Args:
+        title: The epic title (e.g. 'Implement SSO authentication').
+        description: Detailed description or acceptance criteria (HTML supported).
+        assigned_to: Email address of the user to assign this epic to.
+        priority: Priority level 1-4, where 1 is highest (default: 2).
+        parent_id: Optional ID of a parent work item to link this epic under.
+        start_date: Start date in YYYY-MM-DD format (defaults to today).
+        end_date: End date in YYYY-MM-DD format (defaults to start_date + sprint_days).
+        sprint_days: Number of days for the sprint duration (default: 7).
+        project_id: Azure DevOps project name or ID (uses default project if omitted).
+    """
+    try:
+        project = project_id or DEFAULT_PROJECT
+        project_encoded = requests.utils.quote(project)
+
+        if start_date:
+            start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+        else:
+            start_dt = datetime.now()
+
+        if end_date:
+            end_dt = datetime.strptime(end_date, "%Y-%m-%d")
+        else:
+            end_dt = start_dt + timedelta(days=sprint_days)
+
+        start_date_iso = start_dt.strftime("%Y-%m-%dT00:00:00Z")
+        end_date_iso = end_dt.strftime("%Y-%m-%dT00:00:00Z")
+
+        patch_document = [
+            {
+                "op": "add",
+                "path": "/fields/System.Title",
+                "value": title
+            },
+            {
+                "op": "add",
+                "path": "/fields/Microsoft.VSTS.Scheduling.StartDate",
+                "value": start_date_iso
+            },
+            {
+                "op": "add",
+                "path": "/fields/Microsoft.VSTS.Scheduling.TargetDate",
+                "value": end_date_iso
+            }
+        ]
+
+        if description:
+            patch_document.append({
+                "op": "add",
+                "path": "/fields/System.Description",
+                "value": description
+            })
+
+        if assigned_to:
+            patch_document.append({
+                "op": "add",
+                "path": "/fields/System.AssignedTo",
+                "value": assigned_to
+            })
+
+        if priority:
+            patch_document.append({
+                "op": "add",
+                "path": "/fields/Microsoft.VSTS.Common.Priority",
+                "value": priority
+            })
+
+        if parent_id:
+            parent_url = (
+                f"{AZURE_DEVOPS_ORG_URL}/{project_encoded}/"
+                f"_apis/wit/workItems/{parent_id}"
+            )
+            patch_document.append({
+                "op": "add",
+                "path": "/relations/-",
+                "value": {
+                    "rel": "System.LinkTypes.Hierarchy-Reverse",
+                    "url": parent_url,
+                    "attributes": {
+                        "comment": "Linked via MCP Agent"
+                    }
+                }
+            })
+
+        url = (
+            f"{AZURE_DEVOPS_ORG_URL}/{project_encoded}/"
+            f"_apis/wit/workitems/$Epic?api-version=7.1"
+        )
+
+        headers = {
+            "Content-Type": "application/json-patch+json"
+        }
+
+        response = requests.patch(
+            url,
+            json=patch_document,
+            headers=headers,
+            auth=HTTPBasicAuth('', AZURE_DEVOPS_PAT)
+        )
+
+        if response.status_code == 200:
+            data = response.json()
+            result = {
+                "id": data.get("id"),
+                "title": data.get("fields", {}).get("System.Title"),
+                "state": data.get("fields", {}).get("System.State"),
+                "type": data.get("fields", {}).get("System.WorkItemType"),
+                "startDate": start_dt.strftime("%Y-%m-%d"),
+                "endDate": end_dt.strftime("%Y-%m-%d"),
+                "sprintDays": sprint_days,
+                "url": data.get("_links", {}).get("html", {}).get("href"),
+                "message": f"Epic {data.get('id')} created successfully (Sprint: {start_dt.strftime('%Y-%m-%d')} to {end_dt.strftime('%Y-%m-%d')})"
+            }
+            if parent_id:
+                result["parentId"] = parent_id
+                result["message"] += f" and linked to parent {parent_id}"
+            return result
+        else:
+            return {
+                "error": f"Failed to create Epic. Status {response.status_code}: {response.text}"
+            }
+
+    except Exception as e:
+        return {"error": str(e)}
+
+@mcp.tool(name="workitems_daily_overview")
+def workitems_daily_overview(
+    assigned_to: str = None,
+    project_id: str = None
+) -> dict:
+    """
+    Returns all active work items sorted by deadline proximity.
+    Items closest to or past their deadline appear first with urgency labels.
+    Use this when the user asks 'what are my tasks for today?' or similar.
+
+    Args:
+        assigned_to: Optional email to filter items assigned to a specific user.
+        project_id: Azure DevOps project name or ID (uses default project if omitted).
+    """
+    try:
+        project = project_id or DEFAULT_PROJECT
+        connection = get_azure_connection()
+
+        if project and len(project) == 36 and project.count('-') == 4:
+            try:
+                core_client = connection.clients.get_core_client()
+                project_obj = core_client.get_project(project)
+                project = project_obj.name
+            except:
+                pass
+
+        wit_client = connection.clients.get_work_item_tracking_client()
+
+        conditions = [
+            f"[System.TeamProject] = '{project}'",
+            "[System.State] <> 'Closed'",
+            "[System.State] <> 'Removed'",
+            "[System.State] <> 'Done'"
+        ]
+
+        if assigned_to:
+            conditions.append(f"[System.AssignedTo] = '{assigned_to}'")
+
+        where_clause = " AND ".join(conditions)
+
+        wiql = {
+            "query": f"""
+                SELECT [System.Id], [System.Title], [System.State],
+                       [System.WorkItemType], [System.AssignedTo],
+                       [Microsoft.VSTS.Common.Priority],
+                       [Microsoft.VSTS.Scheduling.TargetDate],
+                       [Microsoft.VSTS.Scheduling.StartDate]
+                FROM WorkItems
+                WHERE {where_clause}
+                ORDER BY [Microsoft.VSTS.Scheduling.TargetDate] ASC
+            """
+        }
+
+        result = wit_client.query_by_wiql(wiql, top=200)
+        today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+
+        work_items = []
+        if result.work_items:
+            ids = [item.id for item in result.work_items]
+
+            fields = [
+                "System.Id", "System.Title", "System.State",
+                "System.WorkItemType", "System.AssignedTo",
+                "Microsoft.VSTS.Common.Priority",
+                "Microsoft.VSTS.Scheduling.TargetDate",
+                "Microsoft.VSTS.Scheduling.StartDate"
+            ]
+            items = wit_client.get_work_items(ids, fields=fields)
+
+            for item in items:
+                target_date_str = item.fields.get("Microsoft.VSTS.Scheduling.TargetDate")
+                start_date_str = item.fields.get("Microsoft.VSTS.Scheduling.StartDate")
+
+                days_remaining = None
+                urgency = "NO DEADLINE"
+                target_date_display = None
+
+                if target_date_str:
+                    try:
+                        target_dt = datetime.strptime(
+                            str(target_date_str)[:10], "%Y-%m-%d"
+                        )
+                        days_remaining = (target_dt - today).days
+                        target_date_display = target_dt.strftime("%Y-%m-%d")
+
+                        if days_remaining < 0:
+                            urgency = "OVERDUE"
+                        elif days_remaining == 0:
+                            urgency = "DUE TODAY"
+                        elif days_remaining <= 2:
+                            urgency = "DUE SOON"
+                        else:
+                            urgency = "UPCOMING"
+                    except (ValueError, TypeError):
+                        pass
+
+                start_date_display = None
+                if start_date_str:
+                    try:
+                        start_date_display = datetime.strptime(
+                            str(start_date_str)[:10], "%Y-%m-%d"
+                        ).strftime("%Y-%m-%d")
+                    except (ValueError, TypeError):
+                        pass
+
+                assigned = item.fields.get("System.AssignedTo")
+                assigned_name = assigned.get("displayName") if isinstance(assigned, dict) else None
+
+                work_items.append({
+                    "id": item.id,
+                    "title": item.fields.get("System.Title"),
+                    "type": item.fields.get("System.WorkItemType"),
+                    "state": item.fields.get("System.State"),
+                    "priority": item.fields.get("Microsoft.VSTS.Common.Priority"),
+                    "assignedTo": assigned_name,
+                    "startDate": start_date_display,
+                    "targetDate": target_date_display,
+                    "daysRemaining": days_remaining,
+                    "urgency": urgency
+                })
+
+        def sort_key(item):
+            if item["daysRemaining"] is not None:
+                return (0, item["daysRemaining"])
+            else:
+                return (1, 0)
+
+        work_items.sort(key=sort_key)
+
+        overdue = sum(1 for i in work_items if i["urgency"] == "OVERDUE")
+        due_today = sum(1 for i in work_items if i["urgency"] == "DUE TODAY")
+        due_soon = sum(1 for i in work_items if i["urgency"] == "DUE SOON")
+
+        return {
+            "project": project,
+            "date": today.strftime("%Y-%m-%d"),
+            "totalItems": len(work_items),
+            "overdue": overdue,
+            "dueToday": due_today,
+            "dueSoon": due_soon,
+            "items": work_items,
+            "message": f"Daily overview: {overdue} overdue, {due_today} due today, {due_soon} due soon, {len(work_items)} total active items"
+        }
+
+    except Exception as e:
+        return {"error": str(e), "project": project_id or DEFAULT_PROJECT}
+
+@mcp.tool(name="workitems_search_similar")
+def workitems_search_similar(
+    search_text: str,
+    project_id: str = None,
+    top: int = 10
+) -> dict:
+    """
+    Searches for existing work items that are similar to the given text.
+    Use this when a user pastes code, a description, or error details to find
+    related existing work items (bugs, epics, tasks, etc.) before creating a new one.
+
+    Args:
+        search_text: The text to search for (code snippet, error message, description, etc.).
+        project_id: Azure DevOps project name or ID (uses default project if omitted).
+        top: Maximum number of results to return (default: 10).
+    """
+    try:
+        project = project_id or DEFAULT_PROJECT
+        connection = get_azure_connection()
+
+        if project and len(project) == 36 and project.count('-') == 4:
+            try:
+                core_client = connection.clients.get_core_client()
+                project_obj = core_client.get_project(project)
+                project = project_obj.name
+            except:
+                pass
+
+        wit_client = connection.clients.get_work_item_tracking_client()
+
+        stop_words = {
+            "the", "a", "an", "is", "are", "was", "were", "be", "been",
+            "being", "have", "has", "had", "do", "does", "did", "will",
+            "would", "could", "should", "may", "might", "can", "shall",
+            "to", "of", "in", "for", "on", "with", "at", "by", "from",
+            "as", "into", "through", "during", "before", "after", "and",
+            "but", "or", "nor", "not", "so", "yet", "if", "then", "else",
+            "when", "where", "how", "what", "which", "who", "whom",
+            "this", "that", "these", "those", "it", "its", "i", "me",
+            "my", "we", "our", "you", "your", "he", "she", "they", "them"
+        }
+
+        words = search_text.replace("\n", " ").replace("\r", " ").split()
+        keywords = []
+        for word in words:
+            clean = word.strip(".,;:!?()[]{}\"'`")
+            if len(clean) >= 3 and clean.lower() not in stop_words:
+                keywords.append(clean)
+                if len(keywords) >= 8: 
+                    break
+
+        if not keywords:
+            return {
+                "project": project,
+                "count": 0,
+                "items": [],
+                "message": "Could not extract meaningful keywords from the provided text."
+            }
+
+        title_conditions = [
+            f"[System.Title] Contains '{kw}'" for kw in keywords
+        ]
+        desc_conditions = [
+            f"[System.Description] Contains '{kw}'" for kw in keywords
+        ]
+
+        search_clause = " OR ".join(title_conditions + desc_conditions)
+
+        wiql = {
+            "query": f"""
+                SELECT [System.Id], [System.Title], [System.State],
+                       [System.WorkItemType], [System.AssignedTo],
+                       [Microsoft.VSTS.Common.Priority]
+                FROM WorkItems
+                WHERE [System.TeamProject] = '{project}'
+                  AND [System.State] <> 'Closed'
+                  AND [System.State] <> 'Removed'
+                  AND ({search_clause})
+                ORDER BY [System.CreatedDate] DESC
+            """
+        }
+
+        result = wit_client.query_by_wiql(wiql, top=top)
+
+        work_items = []
+        if result.work_items:
+            ids = [item.id for item in result.work_items[:top]]
+            items = wit_client.get_work_items(ids)
+            for item in items:
+                assigned = item.fields.get("System.AssignedTo")
+                assigned_name = assigned.get("displayName") if isinstance(assigned, dict) else None
+
+                work_items.append({
+                    "id": item.id,
+                    "title": item.fields.get("System.Title"),
+                    "type": item.fields.get("System.WorkItemType"),
+                    "state": item.fields.get("System.State"),
+                    "priority": item.fields.get("Microsoft.VSTS.Common.Priority"),
+                    "assignedTo": assigned_name
+                })
+
+        return {
+            "project": project,
+            "searchKeywords": keywords,
+            "count": len(work_items),
+            "items": work_items,
+            "message": f"Found {len(work_items)} similar work items matching keywords: {', '.join(keywords)}"
+        }
+
+    except Exception as e:
+        return {"error": str(e), "project": project_id or DEFAULT_PROJECT}
+
 @mcp.tool(name="workitems_echo")
 def workitems_echo(message: str) -> str:
-    """Echo utility for connectivity testing."""
+    """
+    Simple echo tool for verifying MCP server connectivity.
+
+    Args:
+        message: Any string message to echo back.
+
+    Returns:
+        The input message prefixed with 'ECHO: '.
+    """
     return f"ECHO: {message}"
 
 
