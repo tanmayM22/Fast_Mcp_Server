@@ -1,0 +1,25 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+venv/
+.venv/
+env/
+
+# IDE
+.vscode/
+.idea/
+.gemini/
+
+# OS
+Thumbs.db
+.DS_Store
+
+# Presentations / binary artifacts
+*.pptx

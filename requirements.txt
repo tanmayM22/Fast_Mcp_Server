@@ -1,0 +1,5 @@
+fastmcp
+azure-devops
+msrest
+python-dotenv
+requests
